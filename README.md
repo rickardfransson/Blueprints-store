@@ -66,7 +66,7 @@ If you installed Blueprint Store through HACS and then update to 2026.11, it mov
 
 1. Open **Blueprint Store** from the sidebar.
 2. Search, pick a category, or filter by type (automation, script or template). Sort by most popular, recently updated or name.
-3. Click a blueprint to see its description, its requirements and the settings you'll be asked for.
+3. Click a blueprint to see its formatted description (images are shown as links, so nothing is loaded from other sites), its requirements and the settings you'll be asked for.
 4. Click **Show code** if you want to read it, then **Install**.
 5. Go to **Settings → Automations & scenes → Blueprints** and create an automation from it, as you would with any other blueprint.
 

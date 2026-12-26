@@ -35,3 +35,14 @@ jobs:
         run: pip install pytest-homeassistant-custom-component
       - name: Kör tester
         run: python -m pytest -v tests
+
+  frontend:
+    name: Tester av sidans JavaScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Kör tester
+        run: node --test tests/frontend/*.test.mjs

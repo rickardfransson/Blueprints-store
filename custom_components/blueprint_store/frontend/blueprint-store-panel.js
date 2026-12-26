@@ -1,8 +1,9 @@
 /* Blueprint Store – the page in Home Assistant's sidebar.
  *
  * Plain JavaScript, no build step. All text from the catalog (which comes
- * from the forum) is set with textContent and never as HTML, so nothing in
- * a blueprint description can run as code inside Home Assistant.
+ * from the forum) is added as text nodes and never as HTML, so nothing in
+ * a blueprint description can run as code inside Home Assistant. Formatting
+ * in descriptions is built element by element, see renderDescription.
  *
  * Translations: the page follows the language chosen in the user's Home
  * Assistant profile. Swedish and English are included; any other language
@@ -111,6 +112,7 @@ const TRANSLATIONS = {
     byLine: (author, likes, when) => `by ${author} · ♥ ${likes} · updated ${when}`,
     close: "Close",
     noDescription: "No description.",
+    descriptionLabels: { image: "Image", details: "Details" },
     requirements: "Requirements",
     haVersion: (v) => `Home Assistant ${v || "(any version)"}`,
     youHave: (v) => ` – you have ${v}`,
@@ -241,6 +243,7 @@ const TRANSLATIONS = {
     byLine: (author, likes, when) => `av ${author} · ♥ ${likes} · uppdaterad ${when}`,
     close: "Stäng",
     noDescription: "Ingen beskrivning.",
+    descriptionLabels: { image: "Bild", details: "Detaljer" },
     requirements: "Krav",
     haVersion: (v) => `Home Assistant ${v || "(ingen gräns)"}`,
     youHave: (v) => ` – du har ${v}`,
@@ -367,6 +370,327 @@ function cardSummary(bp, max = 180) {
     text = n === name || LINK_LABELS.has(n) ? "" : first.replace(/\s+/g, " ");
   }
   return text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
+}
+
+// ---------------------------------------------------------- beskrivningar
+//
+// Beskrivningarna är skrivna i Markdown, ofta med lite HTML. De tolkas här och
+// byggs upp nod för nod med h(), aldrig med innerHTML. Bara taggarna nedan kan
+// skapas, inga attribut följer med och bara http(s)-adresser blir länkar.
+// Bilder hämtas inte, eftersom det skulle avslöja användarens IP-adress för
+// den som lagt upp bilden. De visas som en länk i stället.
+
+const MD_MAX_CHARS = 30000;  // längre texter visas oformaterade
+const MD_MAX_DEPTH = 8;
+
+const MD_INLINE_TAGS = {
+  b: "strong", strong: "strong", i: "em", em: "em", u: "u", ins: "u", s: "s", del: "s", strike: "s",
+  code: "code", kbd: "code", tt: "code", sup: "sup", sub: "sub", mark: "mark",
+};
+// Taggar utan egen betydelse här. Texten i dem visas, men inte taggen. Allt
+// annat inom <> (t.ex. <skrivarens_namn>) är vanlig text och visas som det är.
+const MD_DROPPED_TAGS = /^<\/?(?:a|b|strong|i|em|u|ins|s|del|strike|code|kbd|tt|sup|sub|mark|img|span|font|small|big|center|ha-icon|picture|source|table|thead|tbody|tr|td|th|details|summary)(?:\s[^<>]*)?\/?>$/i;
+const MD_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", ndash: "–", mdash: "—",
+  hellip: "…", rarr: "→", larr: "←", deg: "°", copy: "©", bull: "•", middot: "·", times: "×" };
+
+function safeUrl(raw) {
+  try {
+    const url = new URL(String(raw).replace(/&amp;/g, "&"));
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch (_err) {
+    return null;  // relativa länkar har inget att vara relativa till
+  }
+}
+
+function mdLink(url, children) {
+  const href = safeUrl(url);
+  if (!href) return children;
+  return [h("a", { href, title: href, target: "_blank", rel: "noopener noreferrer" }, ...children)];
+}
+
+function decodeEntity(entity) {
+  const body = entity.slice(1, -1);
+  if (body[0] !== "#") return MD_ENTITIES[body] ?? entity;
+  const code = /^#x/i.test(body) ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+  return code > 31 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : entity;
+}
+
+const htmlAttr = (attrs, name) => {
+  const m = attrs.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i"));
+  return m ? m[1] ?? m[2] ?? m[3] : "";
+};
+
+// Inga lookbehinds: äldre Safari kan inte läsa dem och då laddas inte sidan alls.
+const MD_INLINE = new RegExp([
+  /\\(?<esc>[!-/:-@[-`{-~])/,
+  /(?<tick>`+)(?<code>[^`]|[^`][^]*?[^`])\k<tick>(?!`)/,
+  /!\[(?<alt>[^\]]*)\]\(\s*<?(?<src>[^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)>?[^()]*\)/,
+  /\[(?<text>(?:[^[\]]|\[[^[\]]*\])*)\]\(\s*<?(?<href>[^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/,
+  /<(?<auto>https?:\/\/[^\s<>]+)>/,
+  /(?<url>https?:\/\/[^\s<>"`|]+)/,
+  /<a(?<aAttrs>\s[^<>]*)>(?<aText>[^]*?)<\/a\s*>/,
+  /<img(?<imgAttrs>\s[^<>]*)>/,
+  /<(?<tag>b|strong|i|em|u|ins|s|del|strike|code|kbd|tt|sup|sub|mark)(?:\s[^<>]*)?>(?<inner>[^]*?)<\/\k<tag>\s*>/,
+  /(?<other><\/?[a-z][^<>]*>)/,
+  /\*\*\*(?=[^\s*])(?<both>[^]*?[^\s*])\*\*\*/,
+  /(?<strongMark>\*\*|__)(?=\S)(?<strong>[^]*?\S)\k<strongMark>(?![*_])/,
+  /~~(?=\S)(?<strike>[^]*?\S)~~/,
+  /(?<emMark>[*_])(?=[^\s*_])(?<em>(?:[^*_]|\*\*|__|[\p{L}\p{N}]_(?=[\p{L}\p{N}]))*?)\k<emMark>/,
+  /(?<entity>&(?:#\d{1,7}|#x[\da-f]{1,6}|[a-z]{2,8});)/,
+  /(?<br>[ \t]*\n[ \t]*)/,
+].map((r) => r.source).join("|"), "giu");
+
+const WORD = /[\p{L}\p{N}]/u;
+
+function mdInline(text, ctx, depth = 0) {
+  if (depth > MD_MAX_DEPTH) return [text];
+  const sub = (s, c = ctx) => mdInline(s, c, depth + 1);
+  // En länk inuti en länk går inte att klicka på, så där visas bara texten.
+  const link = (url, make) => (ctx.inLink ? make(ctx) : mdLink(url, make({ ...ctx, inLink: true })));
+  const image = (alt, src) => {
+    const label = alt.trim() || ctx.imageLabel;
+    return link(src, () => [ctx.inLink ? label : `🖼 ${label}`]);
+  };
+  const out = [];
+  const re = new RegExp(MD_INLINE.source, MD_INLINE.flags);
+  let plain = 0;  // början på texten som ännu inte är utskriven
+  let m;
+  while ((m = re.exec(text))) {
+    const g = m.groups;
+    let end = re.lastIndex;
+    let nodes;
+    const mark = g.strongMark || g.emMark;
+    if (mark && mark[0] === "_" && (WORD.test(text[m.index - 1] || "") || WORD.test(text[end] || ""))) {
+      re.lastIndex = m.index + mark.length;  // blueprint_import är inte kursivt
+      continue;
+    }
+    if (g.esc) nodes = [g.esc];
+    else if (g.tick) nodes = [h("code", {}, g.code.replace(/\s*\n\s*/g, " ").replace(/^ (.+) $/, "$1"))];
+    else if (g.alt !== undefined) nodes = image(g.alt, g.src);
+    else if (g.text !== undefined && g.href && !/[/#.:]/.test(g.href)) {
+      // Inte en länk utan en röstmening, t.ex. "[lampan](på|av)".
+      out.push(text.slice(plain, m.index + 1));
+      plain = re.lastIndex = m.index + 1;
+      continue;
+    } else if (g.text !== undefined) nodes = link(g.href, (c) => sub(g.text.trim() || g.href, c));
+    else if (g.auto) nodes = link(g.auto, () => [g.auto]);
+    else if (g.url) {
+      // Skiljetecken efter adressen hör till meningen, inte till adressen.
+      let url = g.url.replace(/[.,;:!?'*_~\]]+$/, "");
+      while (url.endsWith(")") && url.split(")").length > url.split("(").length) {
+        url = url.slice(0, -1).replace(/[.,;:!?'*_~\]]+$/, "");
+      }
+      end = m.index + url.length;
+      nodes = link(url, () => [url]);
+    } else if (g.aAttrs !== undefined) nodes = link(htmlAttr(g.aAttrs, "href"), (c) => sub(g.aText, c));
+    else if (g.imgAttrs !== undefined) nodes = image(htmlAttr(g.imgAttrs, "alt"), htmlAttr(g.imgAttrs, "src"));
+    else if (g.tag) nodes = [h(MD_INLINE_TAGS[g.tag.toLowerCase()], {}, ...sub(g.inner))];
+    else if (g.other) nodes = MD_DROPPED_TAGS.test(g.other) ? [] : [g.other];
+    else if (g.both) nodes = [h("strong", {}, h("em", {}, ...sub(g.both)))];
+    else if (g.strong) nodes = [h("strong", {}, ...sub(g.strong))];
+    else if (g.strike) nodes = [h("s", {}, ...sub(g.strike))];
+    else if (g.em) nodes = [h("em", {}, ...sub(g.em))];
+    else if (g.entity) nodes = [decodeEntity(g.entity)];
+    else nodes = [h("br")];
+    if (m.index > plain) out.push(text.slice(plain, m.index));
+    out.push(...nodes);
+    plain = re.lastIndex = end;
+  }
+  if (plain < text.length) out.push(text.slice(plain));
+  return out;
+}
+
+// Skriver om HTML-taggar som delar in texten (stycken, listor, rubriker) till
+// Markdown, så att bara ett format behöver tolkas. Kod lämnas orörd.
+const MD_BLOCK_HTML = /(^[ \t]*(```+(?=[^`\n]*$)|~~~+)[^]*?(?:^[ \t]*\2[`~]*[ \t]*$|$(?![^]))|(`+)[^`\n]+\3|<code>[^]*?<\/code>)|<!--[^]*?-->|<pre(?:\s[^<>]*)?>([^]*?)<\/pre\s*>|[ \t]*<(\/?)(br|hr|p|div|ul|ol|li|h[1-6]|details|summary|blockquote)(?:\s[^<>]*)?\/?>[ \t]*/gim;
+
+function mdFromHtml(text) {
+  const lists = [];
+  return text.replace(MD_BLOCK_HTML, (all, code, _fence, _tick, pre, close, name) => {
+    if (code) return all;
+    if (pre !== undefined) return `\n\n\`\`\`\n${pre.replace(/<\/?code[^<>]*>/gi, "")}\n\`\`\`\n\n`;
+    if (!name) return "";
+    const tag = name.toLowerCase();
+    if (tag === "br") return "\n";
+    if (tag === "hr") return "\n\n---\n\n";
+    if (tag === "details") return `\n\n<${close}details>\n\n`;
+    if (tag === "summary") return close ? "</summary>\n\n" : "\n\n<summary>";
+    if (tag === "ul" || tag === "ol") {
+      if (close) lists.pop();
+      else lists.push(tag);
+      return lists.length ? "\n" : "\n\n";
+    }
+    if (tag === "li") {
+      if (close) return "";
+      const indent = "   ".repeat(Math.min(Math.max(lists.length - 1, 0), MD_MAX_DEPTH));
+      return `\n${indent}${lists[lists.length - 1] === "ol" ? "1." : "-"} `;
+    }
+    if (/^h\d$/.test(tag)) return close ? "\n\n" : `\n\n${"#".repeat(Number(tag[1]))} `;
+    return "\n\n";
+  });
+}
+
+const MD_FENCE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/;  // ```kod``` på en rad är inget block
+const MD_HEADING = /^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+const MD_RULE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const MD_ITEM = /^(\s*)([-*+•]|\d{1,4}[.)])(\s+|$)(.*)$/;
+const MD_TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+
+const indentOf = (line) => line.length - line.trimStart().length;
+
+function tableCells(row) {
+  const cells = [""];
+  // Ett | i kod eller efter \ hör till cellen och delar den inte.
+  for (const part of row.trim().replace(/^\|/, "").match(/\\\||`[^`]*`|[^]/g) || []) {
+    if (part === "|") cells.push("");
+    else cells[cells.length - 1] += part === "\\|" ? "|" : part;
+  }
+  if (cells.length > 1 && !cells[cells.length - 1].trim()) cells.pop();  // avslutande |
+  return cells.map((c) => c.trim());
+}
+
+function mdBlocks(lines, ctx, depth = 0) {
+  if (depth > MD_MAX_DEPTH) return [h("p", {}, lines.join("\n"))];
+  const out = [];
+  const isTable = (i) => lines[i].includes("|") && lines[i + 1]?.includes("|") && MD_TABLE_RULE.test(lines[i + 1]);
+  const startsBlock = (i) => {
+    const line = lines[i];
+    return !line.trim() || MD_FENCE.test(line) || MD_HEADING.test(line) || MD_RULE.test(line)
+      || MD_ITEM.test(line) || /^\s*>/.test(line) || /^<\/?(?:details|summary)>/.test(line) || isTable(i);
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if (!line.trim()) { i++; continue; }
+
+    if ((m = line.match(MD_FENCE))) {
+      const indent = indentOf(line);
+      const body = [];
+      for (i++; i < lines.length; i++) {
+        const t = lines[i].trim();
+        if (t.startsWith(m[1]) && !t.replaceAll(m[1][0], "")) break;
+        body.push(lines[i].slice(Math.min(indent, indentOf(lines[i]))));
+      }
+      i++;
+      out.push(h("pre", {}, h("code", {}, body.join("\n"))));
+    } else if ((m = line.match(MD_HEADING))) {
+      // Rutan har redan h2 och h3, så beskrivningens rubriker börjar på h4.
+      if (m[2]) out.push(h(`h${Math.min(m[1].length + 3, 6)}`, {}, ...mdInline(m[2], ctx)));
+      i++;
+    } else if (MD_RULE.test(line)) {
+      out.push(h("hr"));
+      i++;
+    } else if (line === "<details>") {
+      const body = [];
+      let open = 1;
+      for (i++; i < lines.length; i++) {
+        if (lines[i] === "<details>") open++;
+        else if (lines[i] === "</details>" && !--open) break;
+        body.push(lines[i]);
+      }
+      i++;
+      let label = null;
+      const start = body.findIndex((l) => l.trim());
+      if (start >= 0 && body[start].startsWith("<summary>")) {
+        let stop = start;
+        while (stop < body.length - 1 && !body[stop].includes("</summary>")) stop++;
+        label = body.splice(start, stop - start + 1).join(" ").replace(/<\/?summary>/g, "").trim();
+      }
+      out.push(h("details", {},
+        h("summary", {}, ...(label ? mdInline(label.replace(/^#+\s+/, ""), ctx) : [ctx.detailsLabel])),
+        ...mdBlocks(body, ctx, depth + 1)));
+    } else if (/^<\/?(?:details|summary)>/.test(line)) {
+      // En tagg som saknar sin andra hälft: behåll texten.
+      const rest = line.replace(/<\/?(?:details|summary)>/g, "").trim();
+      if (rest) out.push(h("p", {}, ...mdInline(rest, ctx)));
+      i++;
+    } else if (/^\s*>/.test(line)) {
+      const body = [];
+      for (; i < lines.length; i++) {
+        if (/^\s*>/.test(lines[i])) body.push(lines[i].replace(/^\s*> ?/, ""));
+        else if (startsBlock(i)) break;
+        else body.push(lines[i]);
+      }
+      out.push(h("blockquote", {}, ...mdBlocks(body, ctx, depth + 1)));
+    } else if (isTable(i)) {
+      const head = tableCells(line);
+      const rows = [];
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) rows.push(tableCells(lines[i]));
+      const row = (tag, cells) => h("tr", {}, ...head.map((_c, n) => h(tag, {}, ...mdInline(cells[n] || "", ctx))));
+      out.push(h("div", { class: "table" }, h("table", {},
+        h("thead", {}, row("th", head)),
+        h("tbody", {}, ...rows.map((r) => row("td", r))))));
+    } else if ((m = line.match(MD_ITEM))) {
+      const base = m[1].length;
+      const ordered = /\d/.test(m[2]);
+      const list = h(ordered ? "ol" : "ul", ordered ? { start: String(parseInt(m[2], 10)) } : {});
+      while (i < lines.length) {
+        const item = lines[i].match(MD_ITEM);
+        if (!item || MD_RULE.test(lines[i]) || item[1].length > base + 1 || item[1].length < base
+            || /\d/.test(item[2]) !== ordered) break;
+        const body = [item[4]];
+        for (i++; i < lines.length; i++) {
+          const l = lines[i];
+          if (l.trim() && indentOf(l) > base + 1) { body.push(l); continue; }
+          if (!l.trim()) {
+            // Tom rad: punkten fortsätter bara om nästa rad är indragen.
+            let next = i;
+            while (next < lines.length && !lines[next].trim()) next++;
+            if (next < lines.length && indentOf(lines[next]) > base + 1) { body.push(""); continue; }
+            break;
+          }
+          if (startsBlock(i)) break;
+          body.push(l);
+        }
+        // Ta bort indraget som hör till punkten men behåll det inbördes.
+        const inner = body.slice(1).filter((l) => l.trim() && indentOf(l) > base + 1).map(indentOf);
+        const cut = inner.length ? Math.min(...inner) : 0;
+        const nodes = mdBlocks([body[0], ...body.slice(1).map((l) => l.slice(Math.min(cut, indentOf(l))))], ctx, depth + 1);
+        // En punkt med bara en rad ska inte få luft som ett eget stycke.
+        if (nodes[0]?.tagName === "P") nodes.splice(0, 1, ...nodes[0].childNodes);
+        list.append(h("li", {}, ...nodes));
+        // Tomma rader mellan punkter delar inte listan.
+        let next = i;
+        while (next < lines.length && !lines[next].trim()) next++;
+        if (next > i && next < lines.length && MD_ITEM.test(lines[next])) i = next;
+      }
+      out.push(list);
+    } else if (indentOf(line) >= 4 && depth === 0) {
+      const body = [];
+      for (; i < lines.length && (!lines[i].trim() || indentOf(lines[i]) >= 4); i++) body.push(lines[i].slice(4));
+      out.push(h("pre", {}, h("code", {}, body.join("\n").trimEnd())));
+    } else {
+      const start = i;
+      const body = [line.trim()];
+      for (i++; i < lines.length && !startsBlock(i); i++) {
+        if (i === start + 1 && /^\s*=+\s*$/.test(lines[i])) break;
+        body.push(lines[i].trim());
+      }
+      const under = lines[i] || "";
+      if (body.length === 1 && /^ {0,3}(?:=+|-{2,})\s*$/.test(under)) {
+        out.push(h(under.includes("=") ? "h4" : "h5", {}, ...mdInline(body[0], ctx)));
+        i++;
+      } else {
+        const nodes = mdInline(body.join("\n"), ctx);
+        if (nodes.some((n) => (typeof n === "string" ? n.trim() : n.tagName !== "BR"))) out.push(h("p", {}, ...nodes));
+      }
+    }
+  }
+  return out;
+}
+
+/** Bygger en beskrivning som formaterade noder. */
+export function renderDescription(text, labels = {}) {
+  const source = String(text || "").replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+  const plain = () => h("div", { class: "desc plain" }, source);
+  if (source.length > MD_MAX_CHARS) return plain();
+  const ctx = { imageLabel: labels.image || "Image", detailsLabel: labels.details || "Details" };
+  try {
+    return h("div", { class: "desc" }, ...mdBlocks(mdFromHtml(source).split("\n"), ctx));
+  } catch (_err) {
+    return plain();  // hellre råa tecken än en ruta som inte öppnas
+  }
 }
 
 // Favoriter och senaste besök sparas per användare i Home Assistant, så att
@@ -855,7 +1179,9 @@ class BlueprintStorePanel extends HTMLElement {
         usage,
         bp.installed && usedBy.length ? h("p", { class: "muted small" }, t.removeBlocked) : null,
         sensitiveBox,
-        h("p", { class: "desc" }, bp.description || t.noDescription),
+        bp.description
+          ? renderDescription(bp.description, t.descriptionLabels)
+          : h("p", { class: "muted" }, t.noDescription),
 
         h("h3", {}, t.requirements),
         h("ul", { class: "req" },
@@ -1129,7 +1455,32 @@ const STYLES = `
   .sub { color: var(--secondary-text-color); font-size: 14px; }
   .dlg-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 20px 16px; }
   .dlg-body h3 { font-size: 15px; margin: 18px 0 6px; }
-  .desc { white-space: pre-line; line-height: 1.5; overflow-wrap: anywhere; }
+  .desc { line-height: 1.5; overflow-wrap: anywhere; margin: 14px 0; }
+  .desc.plain { white-space: pre-line; }
+  .desc > :first-child { margin-top: 0; }
+  .desc p, .desc ul, .desc ol, .desc pre, .desc blockquote, .desc details, .desc .table { margin: 0 0 10px; }
+  .desc h4, .desc h5, .desc h6 { margin: 16px 0 6px; font-weight: 600; line-height: 1.3; }
+  .desc h4 { font-size: 17px; }
+  .desc h5 { font-size: 15px; }
+  .desc h6 { font-size: 14px; }
+  .desc ul, .desc ol { padding-left: 24px; }
+  .desc li { margin: 2px 0; }
+  .desc li > ul, .desc li > ol { margin: 2px 0; }
+  .desc a { color: var(--primary-color); }
+  .desc code { font-size: .88em; padding: 1px 4px; border-radius: 4px;
+               background: var(--code-editor-background-color, var(--secondary-background-color)); }
+  .desc pre { padding: 10px 12px; border-radius: 8px; overflow: auto; max-height: 320px; overflow-wrap: normal;
+              background: var(--code-editor-background-color, var(--secondary-background-color)); }
+  .desc pre code { padding: 0; background: none; font-size: 12px; }
+  .desc blockquote { padding: 2px 0 2px 12px; border-left: 3px solid var(--divider-color);
+                     color: var(--secondary-text-color); }
+  .desc blockquote > :last-child, .desc details > :last-child { margin-bottom: 0; }
+  .desc hr { border: 0; border-top: 1px solid var(--divider-color); margin: 14px 0; }
+  .desc summary { cursor: pointer; font-weight: 500; }
+  .desc details[open] > summary { margin-bottom: 6px; }
+  .desc .table { overflow-x: auto; }
+  .desc table { border-collapse: collapse; font-size: 14px; overflow-wrap: normal; }
+  .desc th, .desc td { padding: 5px 10px; border: 1px solid var(--divider-color); text-align: left; vertical-align: top; }
   .req, .inputs { margin: 0; padding-left: 20px; line-height: 1.7; }
   .req li.ok::marker { content: "✓  "; color: var(--success-color, #43a047); }
   .req li.bad::marker { content: "✗  "; color: var(--error-color, #db4437); }
