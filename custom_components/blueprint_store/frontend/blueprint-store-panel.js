@@ -87,6 +87,11 @@ const TRANSLATIONS = {
     nowRequired: "Settings that are now required:",
     addedOptional: "New optional settings:",
     removedInputs: "Removed settings:",
+    changedType: "Settings of a different type:",
+    changedDefault: "New default values:",
+    changedDefaultHelp: "New default values only affect automations where you have not chosen a value yourself.",
+    emptyValue: "empty",
+    updateNeedsHa: (need, have) => `The new version needs Home Assistant ${need} or later, and you have ${have}. Update Home Assistant first, otherwise the blueprint may stop working.`,
     mustAdjust: "Everything listed above that uses the blueprint stops working until you open it and fill in the new settings.",
     showDiff: "Show every change",
     hideDiff: "Hide changes",
@@ -218,6 +223,11 @@ const TRANSLATIONS = {
     nowRequired: "Inställningar som nu är obligatoriska:",
     addedOptional: "Nya valfria inställningar:",
     removedInputs: "Borttagna inställningar:",
+    changedType: "Inställningar som bytt typ:",
+    changedDefault: "Nya standardvärden:",
+    changedDefaultHelp: "Nya standardvärden påverkar bara automationer där du inte har valt ett eget värde.",
+    emptyValue: "tomt",
+    updateNeedsHa: (need, have) => `Den nya versionen kräver Home Assistant ${need} eller senare, och du har ${have}. Uppdatera Home Assistant först, annars kan blueprinten sluta fungera.`,
     mustAdjust: "Allt ovan som använder blueprinten slutar fungera tills du öppnar det och fyller i de nya inställningarna.",
     showDiff: "Visa alla ändringar",
     hideDiff: "Dölj ändringarna",
@@ -1239,22 +1249,30 @@ class BlueprintStorePanel extends HTMLElement {
       return;
     }
     box.lastChild.remove();
-    const names = (list) => list.map((i) => i.name || i.key).join(", ");
+    const label = (i) => (i.name || i.key)
+      + (i.old != null && i.new != null ? ` (${i.old || t.emptyValue} → ${i.new || t.emptyValue})` : "");
+    const names = (list) => list.map(label).join(", ");
     const groups = [
       [res.added_required, t.addedRequired, "bad"],
       [res.now_required, t.nowRequired, "bad"],
-      [res.added_optional, t.addedOptional, ""],
+      [res.changed_type, t.changedType, ""],
+      [res.changed_default, t.changedDefault, ""],
       [res.removed, t.removedInputs, ""],
+      [res.added_optional, t.addedOptional, ""],
     ].filter(([list]) => list?.length);
 
     if (res.identical) {
       box.append(h("p", {}, t.changesIdentical));
       return;
     }
-    if (!groups.length) box.append(h("p", { class: "success" }, "✓ ", t.changesNone));
+    if (res.ha_too_old) {
+      box.append(h("div", { class: "notice warn-box" }, t.updateNeedsHa(res.min_ha_version, res.ha_version)));
+    }
+    if (!groups.length && !res.ha_too_old) box.append(h("p", { class: "success" }, "✓ ", t.changesNone));
     for (const [list, label, cls] of groups) {
       box.append(h("p", { class: cls ? `change ${cls}` : "change" }, h("strong", {}, label), " ", names(list)));
     }
+    if (res.changed_default?.length) box.append(h("p", { class: "muted small" }, t.changedDefaultHelp));
     const breaking = (res.added_required?.length || 0) + (res.now_required?.length || 0);
     if (breaking && (res.used_by || bp.used_by || []).length) {
       box.append(h("div", { class: "notice warn-box" }, t.mustAdjust));

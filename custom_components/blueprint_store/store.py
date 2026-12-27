@@ -10,14 +10,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import difflib
+import json
 import logging
 from pathlib import Path
 from typing import Any
+
+from awesomeversion import AwesomeVersion, AwesomeVersionException
 
 from homeassistant.components.blueprint import importer, models
 from homeassistant.components.blueprint.const import BLUEPRINT_FOLDER
 from homeassistant.components.blueprint.errors import BlueprintInUse, FileAlreadyExists
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -151,13 +155,43 @@ def _flat_inputs(inputs: Any) -> dict[str, dict[str, Any]]:
     return flat
 
 
-def _inputs_of(text: str) -> dict[str, dict[str, Any]]:
+def _meta_of(text: str) -> dict[str, Any]:
     try:
         data = yaml_util.parse_yaml(text)
     except Exception:  # noqa: BLE001
         return {}
     meta = data.get("blueprint") if isinstance(data, dict) else None
-    return _flat_inputs(meta.get("input")) if isinstance(meta, dict) else {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _selector_type(spec: dict[str, Any]) -> str | None:
+    """Typen av inställning, t.ex. "number" eller "entity"."""
+    selector = spec.get("selector")
+    if isinstance(selector, dict) and selector:
+        return str(next(iter(selector)))
+    return selector if isinstance(selector, str) else None
+
+
+# Längre standardvärden än så här (t.ex. hela åtgärdslistor) skrivs inte ut.
+MAX_VALUE_LENGTH = 40
+
+
+def _short_value(value: Any) -> str | None:
+    """Ett standardvärde som kort text. "" betyder tomt, None att det är för långt."""
+    if value is None or value in ("", [], {}):
+        return ""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= MAX_VALUE_LENGTH else None
+
+
+def ha_too_old(min_version: str | None) -> bool:
+    """Kräver blueprinten ett nyare Home Assistant än det som körs?"""
+    if not min_version:
+        return False
+    try:
+        return AwesomeVersion(HA_VERSION) < AwesomeVersion(min_version)
+    except AwesomeVersionException:
+        return False
 
 
 def compare_blueprints(old_text: str, new_text: str) -> dict[str, Any]:
@@ -166,18 +200,33 @@ def compare_blueprints(old_text: str, new_text: str) -> dict[str, Any]:
     Det viktiga är nya obligatoriska inställningar: de saknas i automationer
     som redan använder blueprinten, och då slutar de fungera.
     """
-    old, new = _inputs_of(old_text), _inputs_of(new_text)
+    new_meta = _meta_of(new_text)
+    old, new = _flat_inputs(_meta_of(old_text).get("input")), _flat_inputs(new_meta.get("input"))
+    requires = new_meta.get("homeassistant")
+    min_version = requires.get("min_version") if isinstance(requires, dict) else None
 
-    def item(key: str, spec: dict[str, Any]) -> dict[str, str]:
-        return {"key": key, "name": str(spec.get("name") or key)}
+    def item(key: str, spec: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        return {"key": key, "name": str(spec.get("name") or key), **extra}
 
     added_required, added_optional, now_required = [], [], []
+    changed_type, changed_default = [], []
     for key, spec in new.items():
         required = "default" not in spec
         if key not in old:
             (added_required if required else added_optional).append(item(key, spec))
-        elif required and "default" in old[key]:
+            continue
+        before = old[key]
+        old_type, new_type = _selector_type(before), _selector_type(spec)
+        if old_type and new_type and old_type != new_type:
+            changed_type.append(item(key, spec, old=old_type, new=new_type))
+        if "default" not in before:
+            continue
+        if required:
             now_required.append(item(key, spec))
+        elif before["default"] != spec["default"]:
+            changed_default.append(item(
+                key, spec, old=_short_value(before["default"]), new=_short_value(spec["default"]),
+            ))
     removed = [item(key, spec) for key, spec in old.items() if key not in new]
 
     diff = list(difflib.unified_diff(
@@ -189,7 +238,12 @@ def compare_blueprints(old_text: str, new_text: str) -> dict[str, Any]:
         "added_required": added_required,
         "now_required": now_required,
         "added_optional": added_optional,
+        "changed_type": changed_type,
+        "changed_default": changed_default,
         "removed": removed,
+        "min_ha_version": str(min_version) if min_version else None,
+        "ha_version": HA_VERSION,
+        "ha_too_old": ha_too_old(str(min_version) if min_version else None),
         "diff": "\n".join(diff[:MAX_DIFF_LINES]),
         "diff_truncated": truncated,
         "identical": not diff,

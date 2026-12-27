@@ -11,7 +11,9 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
+from custom_components.blueprint_store import release_notes
 from custom_components.blueprint_store.const import DEFAULT_INDEX_URL, DOMAIN
+from custom_components.blueprint_store.store import compare_blueprints
 
 from .conftest import MOTION_RAW, MOTION_URL, MOTION_YAML, make_index
 
@@ -251,3 +253,89 @@ async def test_all_commands_require_admin(
         res = await ws.receive_json()
         assert not res["success"], command
         assert res["error"]["code"] == "unauthorized", command
+
+
+CHANGED_YAML = (
+    NEW_MOTION_YAML
+    .replace("  domain: automation\n", "  domain: automation\n  homeassistant:\n    min_version: 2099.1.0\n", 1)
+    .replace("default: 100", "default: 50")
+    .replace("      name: Fördröjning\n      selector:\n        number: {min: 0, max: 600}",
+             "      name: Fördröjning\n      selector:\n        duration:")
+)
+
+
+def test_compare_finds_changed_types_defaults_and_version() -> None:
+    res = compare_blueprints(NEW_MOTION_YAML, CHANGED_YAML)
+    assert res["changed_type"] == [
+        {"key": "delay", "name": "Fördröjning", "old": "number", "new": "duration"}]
+    assert res["changed_default"] == [
+        {"key": "brightness", "name": "Ljusstyrka", "old": "100", "new": "50"}]
+    assert res["min_ha_version"] == "2099.1.0" and res["ha_too_old"] is True
+    assert res["added_required"] == res["now_required"] == res["removed"] == []
+
+    same = compare_blueprints(NEW_MOTION_YAML, NEW_MOTION_YAML)
+    assert same["identical"] and not same["ha_too_old"]
+    assert same["changed_type"] == same["changed_default"] == []
+
+
+def test_compare_leaves_out_long_default_values() -> None:
+    long = NEW_MOTION_YAML.replace("default: 100", f"default: {'x' * 200}")
+    [item] = compare_blueprints(NEW_MOTION_YAML, long)["changed_default"]
+    assert item["old"] == "100" and item["new"] is None
+    empty = NEW_MOTION_YAML.replace("default: 100", "default: []")
+    [item] = compare_blueprints(NEW_MOTION_YAML, empty)["changed_default"]
+    assert item["new"] == ""
+
+
+async def _release_notes(ws, msg_id: int, entity_id: str) -> str:
+    await ws.send_json({"id": msg_id, "type": "update/release_notes", "entity_id": entity_id})
+    res = await ws.receive_json()
+    assert res["success"], res
+    result = res["result"]
+    return result["release_notes"] if isinstance(result, dict) else result
+
+
+async def test_update_dialog_shows_comparison(hass, aioclient_mock, hass_ws_client, base_components) -> None:
+    hass.config.language = "sv"
+    await _setup(hass, aioclient_mock)
+    aioclient_mock.get(MOTION_RAW, text=MOTION_YAML)
+    ws = await hass_ws_client(hass)
+    await _install(ws, 1)
+    await hass.async_block_till_done()
+    [state] = hass.states.async_all("update")
+    assert await _release_notes(ws, 2, state.entity_id) == "Du har den senaste versionen."
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(DEFAULT_INDEX_URL, json=make_index(sha="b" * 64))
+    aioclient_mock.get(MOTION_RAW, text=CHANGED_YAML)
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/refresh"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+
+    hass.states.async_set("automation.hall", "on", {"friendly_name": "Hall [nere]", "id": "123"})
+    with patch(
+        "homeassistant.components.automation.automations_with_blueprint",
+        return_value=["automation.hall"],
+    ):
+        notes = await _release_notes(ws, 4, state.entity_id)
+    assert "**Nya obligatoriska inställningar**: Fördröjning" in notes
+    assert "**Nya valfria inställningar**: Ljusstyrka" in notes
+    assert "kräver Home Assistant 2099.1.0" in notes
+    assert 'alert-type="warning"' in notes
+    assert "[Hall \\[nere\\]](/config/automation/edit/123)" in notes
+    assert "+    delay:" in notes
+
+    # Går den nya versionen inte att hämta visas en förklaring i stället för ett fel
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(MOTION_RAW, status=500)
+    assert (await _release_notes(ws, 5, state.entity_id)).startswith("Det gick inte att kolla")
+
+
+async def test_release_notes_escape_text_from_the_author(hass) -> None:
+    evil = MOTION_YAML.replace("name: Lampa", 'name: "<img src=x> [klicka](https://evil.example)"')
+    evil = evil.replace("    light:\n", "    lamp:\n").replace("!input light", "!input lamp")
+    evil += "# ````\n"
+    notes = release_notes.build(hass, {**compare_blueprints(MOTION_YAML, evil), "used_by": []})
+    before_diff = notes.split("<details>")[0]
+    assert "<img" not in before_diff and "[klicka](" not in before_diff
+    assert "`````diff" in notes  # staketet är längre än det i koden
