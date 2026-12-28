@@ -16,7 +16,7 @@ Thousands of blueprints are shared on the [Blueprints Exchange](https://communit
 - **Read the code before you install.** Every blueprint can be previewed, and the forum thread is one click away.
 - **See what a blueprint can control.** Blueprints that lock doors, arm the alarm, change the heating, open covers, run commands, restart Home Assistant, send web requests or can be started from a webhook get a warning badge, so you know before you install.
 - **Get notified about updates.** When the author changes a blueprint you installed through the store, it shows up under **Settings → Updates**, next to your other updates.
-- **Know what an update changes.** Before you update, the store shows which automations and scripts use the blueprint, which settings are new or removed, and every changed line. New required settings are highlighted, because they are what breaks existing automations.
+- **Know what an update changes.** Before you update, the store shows which automations and scripts use the blueprint, which settings are new, changed or removed, and every changed line. You see the same comparison in the store and in the update dialog under **Settings → Updates**. New required settings are highlighted, because they are what breaks existing automations.
 - **Remove blueprints you no longer need.** A blueprint can be removed from the store page once nothing uses it.
 - **Favorites and what's new.** Star the blueprints you want to try later, and see what has been added or changed since your last visit.
 - **Nothing happens on its own.** Blueprints are only installed or updated when you click the button.
@@ -103,11 +103,12 @@ When a blueprint you installed through the store changes, an update entity appea
 
 Updating a blueprint reloads every automation that uses it. If the author made bigger changes, such as adding a required setting, you may need to open those automations and adjust them.
 
-Open the blueprint in the store before updating, and it shows you:
+Open the update, or the blueprint in the store, before updating, and it shows you:
 
 - **which automations and scripts use it**, with links to each one
 - **new required settings** (highlighted in red). Automations that use the blueprint stop working until you open them and fill these in.
-- new optional settings and settings that were removed
+- settings that changed type or got a new default value, new optional settings and settings that were removed
+- **a warning if the new version needs a newer Home Assistant** than the one you have
 - **Show every change**: the full list of changed lines
 
 Check the forum thread too before updating anything important.

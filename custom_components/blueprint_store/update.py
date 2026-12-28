@@ -16,6 +16,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import release_notes
 from .const import DOMAIN
 from .store import BlueprintStore, IndexCoordinator, StoreError
 
@@ -51,7 +52,7 @@ async def async_setup_entry(
 
 class BlueprintUpdate(CoordinatorEntity[IndexCoordinator], UpdateEntity):
     _attr_has_entity_name = True
-    _attr_supported_features = UpdateEntityFeature.INSTALL
+    _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.RELEASE_NOTES
     _attr_icon = "mdi:file-document-refresh-outline"
 
     def __init__(self, store: BlueprintStore, source_url: str) -> None:
@@ -90,7 +91,18 @@ class BlueprintUpdate(CoordinatorEntity[IndexCoordinator], UpdateEntity):
 
     @property
     def release_summary(self) -> str | None:
-        return "The blueprint has changed. Open the forum thread to see what is new."
+        return release_notes.texts(self.hass)["summary"]
+
+    async def async_release_notes(self) -> str | None:
+        """Jämförelsen som visas i uppdateringsrutan. Hämtas först när den öppnas."""
+        t = release_notes.texts(self.hass)
+        if not self.store.update_available(self.source_url):
+            return t["up_to_date"]
+        try:
+            changes = await self.store.async_diff(self.source_url)
+        except (StoreError, OSError):
+            return t["failed"]
+        return release_notes.build(self.hass, changes)
 
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
         try:
